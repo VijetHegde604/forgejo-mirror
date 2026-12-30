@@ -255,13 +255,14 @@ GITHUB_API_URL=https://api.github.com
 MIRROR_INTERVAL=15m
 MIRROR_VISIBILITY=private
 MIRROR_LFS=true
+DELETE_ORPHANED_MIRRORS=false
 REQUEST_TIMEOUT_SECONDS=30
 MIGRATION_TIMEOUT_SECONDS=3600
 DRY_RUN=true
 LOG_LEVEL=INFO
 ```
 
-Remove `DRY_RUN=true` or change it to `false` after checking connectivity; while true, the job reports planned mirror creation without creating repositories. `MIRROR_VISIBILITY` accepts `private` or `preserve`. `EnvironmentFile` uses plain systemd `KEY=value` syntax, not shell syntax, so do not use `export`, shell expansion, or source the file. Keep it owned by root with mode `600`; systemd reads it before starting the restricted service. The module sets `STATE_DIR` itself, so do not add `STATE_DIR` to this file.
+Remove `DRY_RUN=true` or change it to `false` after checking connectivity; while true, the job reports planned changes without creating or deleting repositories. `MIRROR_VISIBILITY` accepts `private` or `preserve`. Deletion stays disabled unless you set `DELETE_ORPHANED_MIRRORS=true`; when enabled, the job removes Forgejo pull mirrors for this GitHub account whose source repository no longer appears in the GitHub listing. It checks that each target is a pull mirror and that its `original_url` points to the configured GitHub account before deleting it. `EnvironmentFile` uses plain systemd `KEY=value` syntax, not shell syntax, so do not use `export`, shell expansion, or source the file. Keep it owned by root with mode `600`; systemd reads it before starting the restricted service. The module sets `STATE_DIR` itself, so do not add `STATE_DIR` to this file.
 
 Putting tokens directly in NixOS configuration or `environment.etc.<name>.text` can expose them through the Nix store or system configuration outputs. The manually created `/etc` file above avoids storing tokens in the Nix store. A secrets manager such as agenix or sops-nix can provision the same environment file declaratively if desired.
 
@@ -317,10 +318,11 @@ The standalone package still needs the required environment variables supplied b
 | `MIRROR_INTERVAL` | `15m` | Ongoing per-repo pull interval configured in Forgejo |
 | `MIRROR_VISIBILITY` | `private` | `private` or `preserve` GitHub visibility |
 | `MIRROR_LFS` | `true` | Import Git LFS objects; requires Forgejo LFS support |
+| `DELETE_ORPHANED_MIRRORS` | `false` | Delete verified Forgejo pull mirrors whose GitHub source is no longer listed |
 | `REQUEST_TIMEOUT_SECONDS` | `30` | Normal API request timeout |
 | `MIGRATION_TIMEOUT_SECONDS` | `3600` | Read timeout for initial Forgejo migration/clone |
 | `STATE_DIR` | `~/.local/state/github-forgejo-mirror` | Directory for lock file |
-| `DRY_RUN` | `false` | Report planned creations without creating them |
+| `DRY_RUN` | `false` | Report planned creations, updates, and deletions without changing repositories |
 | `LOG_LEVEL` | `INFO` | Python log level |
 | `ALLOW_INSECURE_FORGEJO` | `false` | Explicit opt-in to HTTP Forgejo URL on trusted private networks |
 
@@ -338,8 +340,10 @@ Private mirrors need the GitHub token to remain valid for future pulls. If you r
 | GitHub REST | GET | `/user/repos?visibility=all&affiliation=owner&per_page=100` | Enumerate owned repositories; follow `Link: rel="next"` pagination |
 | Forgejo REST | GET | `/user` | Verify the Forgejo token owner |
 | Forgejo REST | GET | `/repos/{owner}/{repo}` | Detect existing targets without overwriting them |
+| Forgejo REST | GET | `/user/repos?limit=50&page=1` | Find owned mirrors to check for deleted GitHub sources (only when `DELETE_ORPHANED_MIRRORS=true`) |
 | Forgejo REST | PATCH | `/repos/{owner}/{repo}` | Reconcile `mirror_interval` on a verified existing pull mirror |
 | Forgejo REST | POST | `/repos/migrate` | Create a new repository with `mirror=true` and `mirror_interval` |
+| Forgejo REST | DELETE | `/repos/{owner}/{repo}` | Delete a verified orphaned pull mirror (only when enabled) |
 
 Forgejo publishes the API reference and OpenAPI document on each instance at `/api/swagger` and `/swagger.v1.json`. Check your own instance's spec if running an older major version or a customized build.
 

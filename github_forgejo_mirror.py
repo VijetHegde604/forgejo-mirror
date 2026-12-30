@@ -52,6 +52,7 @@ class Config:
     mirror_interval: str
     mirror_visibility: str
     mirror_lfs: bool
+    delete_orphaned_mirrors: bool
     request_timeout: int
     migration_timeout: int
     state_dir: Path
@@ -121,6 +122,7 @@ class Config:
             mirror_interval=mirror_interval,
             mirror_visibility=visibility,
             mirror_lfs=boolean("MIRROR_LFS", True),
+            delete_orphaned_mirrors=boolean("DELETE_ORPHANED_MIRRORS", False),
             request_timeout=positive_int("REQUEST_TIMEOUT_SECONDS", 30),
             migration_timeout=positive_int("MIGRATION_TIMEOUT_SECONDS", 3600),
             state_dir=state_dir,
@@ -310,6 +312,33 @@ class ForgejoClient:
             raise RuntimeError(f"Forgejo returned an unexpected response while checking {owner}/{name}")
         return data
 
+    def list_owned_repositories(self, expected_login: str) -> list[dict[str, Any]]:
+        repositories: list[dict[str, Any]] = []
+        page_number = 1
+        while True:
+            response = self.api.request(
+                "GET", "/user/repos", params={"limit": 50, "page": page_number}
+            )
+            try:
+                page = response.json()
+            except ValueError as exc:
+                raise RuntimeError("Forgejo returned invalid JSON while listing repositories") from exc
+            if not isinstance(page, list):
+                raise RuntimeError("Forgejo returned an unexpected repository-list response")
+            repositories.extend(
+                repo for repo in page
+                if isinstance(repo, dict)
+                and str((repo.get("owner") or {}).get("login", "")).casefold() == expected_login.casefold()
+            )
+            if len(page) < 50:
+                break
+            page_number += 1
+        return repositories
+
+    def delete_repository(self, owner: str, name: str) -> None:
+        path = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+        self.api.request("DELETE", path, allowed_statuses=(204,))
+
     def update_mirror_interval(self, owner: str, name: str, interval: str) -> None:
         path = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
         self.api.request("PATCH", path, body={"mirror_interval": interval}, allowed_statuses=(200,))
@@ -364,6 +393,22 @@ def normalize_git_url(value: str) -> str:
     return value.casefold()
 
 
+def is_github_source_for_account(value: str, api_url: str, username: str) -> bool:
+    """Return whether a mirror URL points to this configured GitHub account."""
+    source = urlparse(value.strip())
+    api = urlparse(api_url)
+    expected_host = "github.com" if api.netloc.casefold() == "api.github.com" else api.netloc
+    path = source.path.rstrip("/")
+    if path.casefold().endswith(".git"):
+        path = path[:-4]
+    return (
+        source.scheme in {"https", "http"}
+        and source.netloc.casefold() == expected_host.casefold()
+        and path.casefold().count("/") == 2
+        and path.strip("/").split("/")[0].casefold() == username.casefold()
+    )
+
+
 def duration_seconds(value: str) -> int | None:
     """Parse the Go-style duration format used by Forgejo mirror settings."""
     value = value.strip()
@@ -402,12 +447,17 @@ def run(config: Config) -> int:
         github.verify_account(config.github_username)
         forgejo.verify_account(config.forgejo_username)
         repositories = github.list_owned_repositories(config.github_username)
+        github_source_urls = {
+            normalize_git_url(str(repo.get("clone_url") or ""))
+            for repo in repositories
+        }
 
         created = 0
         already_mirrored = 0
         updated = 0
         conflicts = 0
         failed = 0
+        deleted = 0
 
         for repo in repositories:
             name = str(repo.get("name", ""))
@@ -475,9 +525,34 @@ def run(config: Config) -> int:
                 failed += 1
                 LOG.exception("Failed %s: %s", full_name, exc)
 
+        if config.delete_orphaned_mirrors:
+            try:
+                for target in forgejo.list_owned_repositories(config.forgejo_username):
+                    name = str(target.get("name") or "")
+                    original_url = str(target.get("original_url") or "")
+                    if (
+                        not name
+                        or target.get("mirror") is not True
+                        or not is_github_source_for_account(
+                            original_url, config.github_api_url, config.github_username
+                        )
+                        or normalize_git_url(original_url) in github_source_urls
+                    ):
+                        continue
+                    full_name = f"{config.github_username}/{name}"
+                    if config.dry_run:
+                        LOG.info("DRY RUN would delete orphaned Forgejo mirror for %s", full_name)
+                    else:
+                        forgejo.delete_repository(config.forgejo_username, name)
+                        deleted += 1
+                        LOG.info("Deleted orphaned Forgejo mirror for %s", full_name)
+            except Exception as exc:
+                failed += 1
+                LOG.exception("Failed while checking for orphaned mirrors: %s", exc)
+
         LOG.info(
-            "Finished: discovered=%d created=%d existing=%d conflicts=%d interval_updated=%d failed=%d dry_run=%s",
-            len(repositories), created, already_mirrored, conflicts, updated, failed, config.dry_run,
+            "Finished: discovered=%d created=%d existing=%d conflicts=%d interval_updated=%d deleted=%d failed=%d dry_run=%s",
+            len(repositories), created, already_mirrored, conflicts, updated, deleted, failed, config.dry_run,
         )
         return 1 if failed else 0
     finally:
@@ -489,7 +564,7 @@ def run(config: Config) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Create and maintain personal GitHub → Forgejo pull mirrors")
-    parser.add_argument("--dry-run", action="store_true", help="Do not create repositories; report what would be created")
+    parser.add_argument("--dry-run", action="store_true", help="Do not change repositories; report planned changes")
     args = parser.parse_args()
 
     logging.basicConfig(
